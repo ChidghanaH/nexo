@@ -30,9 +30,13 @@ $f.Add_Shown({ $f.Activate() })
 [Windows.Forms.Application]::Run($f)
 '@ | Set-Content -Encoding UTF8 $redScript
 $red = Start-Process powershell -PassThru -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $redScript
-Start-Sleep 5
-$pre = Shot
-$preFar = $pre.GetPixel(30, [int]($pre.Height / 2)); $preTop = $pre.GetPixel([int]($pre.Width / 2), 10)
+# wait for the red (up to 20 s: a cold PowerShell start took over 5 s in run 8)
+for ($i = 0; $i -lt 40; $i++) {
+  Start-Sleep -Milliseconds 500
+  $pre = Shot
+  $preFar = $pre.GetPixel(30, [int]($pre.Height / 2)); $preTop = $pre.GetPixel([int]($pre.Width / 2), 10)
+  if ((& $isRed $preFar) -and (& $isRed $preTop)) { break }
+}
 "$Name  before Nexo: far=$($preFar.Name) top=$($preTop.Name)"
 $pre.Save((Join-Path $out "$Name-before.png"), [Drawing.Imaging.ImageFormat]::Png)
 if (-not ((& $isRed $preFar) -and (& $isRed $preTop))) {
