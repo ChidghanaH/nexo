@@ -15,15 +15,26 @@ function Shot {
 $isRed = { param($c) $c.R -gt 180 -and $c.G -lt 80 -and $c.B -lt 80 }
 $isDark = { param($c) $c.R -lt 60 -and $c.G -lt 60 -and $c.B -lt 60 }
 
-# 1. the red background (a separate process, so it keeps drawing). Not -WindowStyle Hidden: Windows applies a hidden
-#    start to the first window the process shows, which hid the red form itself (first runs: NO-SCREEN everywhere).
-#    The form covers the screen from 0,0 and brings itself to the front once shown; its console sits behind it.
-$red = Start-Process powershell -PassThru -ArgumentList '-NoProfile','-Command',
-  'Add-Type -AssemblyName System.Windows.Forms, System.Drawing; $f = New-Object Windows.Forms.Form; $f.BackColor = [Drawing.Color]::Red; $f.FormBorderStyle = "None"; $f.StartPosition = "Manual"; $f.Bounds = [Windows.Forms.Screen]::PrimaryScreen.Bounds; $f.ShowInTaskbar = $false; $f.Add_Shown({ $f.Activate() }); [Windows.Forms.Application]::Run($f)'
+# 1. the red background, in a separate process so it keeps drawing. It hides its own console window first (that console
+#    covered the top of the screen in run 4) and then shows a borderless red form over the whole screen. Not started
+#    with -WindowStyle Hidden: Windows applies that to the first window the process shows, which hid the form (run 3).
+$redScript = Join-Path $env:RUNNER_TEMP 'nexo-red.ps1'
+@'
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+Add-Type -Namespace Nx -Name Win -MemberDefinition '[DllImport("kernel32.dll")] public static extern System.IntPtr GetConsoleWindow(); [DllImport("user32.dll")] public static extern bool ShowWindow(System.IntPtr h, int n);'
+[Nx.Win]::ShowWindow([Nx.Win]::GetConsoleWindow(), 0) | Out-Null
+$f = New-Object Windows.Forms.Form
+$f.BackColor = [Drawing.Color]::Red; $f.FormBorderStyle = 'None'; $f.StartPosition = 'Manual'
+$f.Bounds = [Windows.Forms.Screen]::PrimaryScreen.Bounds; $f.ShowInTaskbar = $false
+$f.Add_Shown({ $f.Activate() })
+[Windows.Forms.Application]::Run($f)
+'@ | Set-Content -Encoding UTF8 $redScript
+$red = Start-Process powershell -PassThru -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $redScript
 Start-Sleep 5
 $pre = Shot
 $preFar = $pre.GetPixel(30, [int]($pre.Height / 2)); $preTop = $pre.GetPixel([int]($pre.Width / 2), 10)
 "$Name  before Nexo: far=$($preFar.Name) top=$($preTop.Name)"
+$pre.Save((Join-Path $out "$Name-before.png"), [Drawing.Imaging.ImageFormat]::Png)
 if (-not ((& $isRed $preFar) -and (& $isRed $preTop))) {
   "$Name  RESULT=NO-SCREEN (the red background is not on screen before Nexo starts: test setup, not the app)"
   try { $red.Kill() } catch {}; Start-Sleep 2; return 'NO-SCREEN'

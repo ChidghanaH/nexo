@@ -95,6 +95,16 @@ jobs:
           ./ci/visual-test.ps1 -Exe $exe -Name "2-no-click-through" -Env "NEXO_NO_CLICK_THROUGH=1"
           ./ci/visual-test.ps1 -Exe $exe -Name "3-shown-at-start" -Env "NEXO_SHOW_EARLY=1"
 
+      # The screenshots, to see what the test saw (artifacts of a public repo do not use the private storage quota).
+      - name: Screenshots of the see-through test
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: visual-test-shots
+          path: shots/*.png
+          retention-days: 7
+          if-no-files-found: ignore
+
       # Builds of main publish the installer as a release of this repo (latest, so a plain
       # `gh release download --repo ChidghanaH/nexo --pattern "*.exe"` finds it). Build "artifacts" are not used:
       # the account's shared Actions storage quota fills up; releases do not count against it.
