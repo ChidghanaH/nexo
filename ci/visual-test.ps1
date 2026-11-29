@@ -46,6 +46,7 @@ $psi.UseShellExecute = $false
 $psi.Environment['NEXO_VAULT'] = (Resolve-Path (Join-Path $PSScriptRoot 'stub-vault')).Path
 $psi.Environment['NEXO_PROJECT'] = $PSScriptRoot
 foreach ($e in $Env) { $k, $v = $e -split '=', 2; $psi.Environment[$k] = $v }
+Remove-Item (Join-Path $env:LOCALAPPDATA 'Nexo\app.log') -ErrorAction SilentlyContinue   # each variant reads only its own log
 $app = [Diagnostics.Process]::Start($psi)
 Start-Sleep 12
 
@@ -62,6 +63,11 @@ $result = if (-not (& $isRed $far)) { 'NO-SCREEN (the red background went away w
           elseif ((& $isRed $around) -and (& $isRed $beside) -and (& $isDark $island)) { 'PASS' }
           else { 'FAIL' }
 "$Name  RESULT=$result"
+# 4. the click area follows the page: the stand-in page reports 300x200 after 2 s; the app logs each new size.
+$log = Join-Path $env:LOCALAPPDATA 'Nexo\app.log'
+$sizes = if (Test-Path $log) { Select-String -Path $log -Pattern 'island size (\d+)x(\d+)' | Select-Object -Last 3 | ForEach-Object { $_.Line } } else { @() }
+$click = if ($sizes -match 'island size 300x200') { 'PASS' } else { 'FAIL (the app never received the page''s island size: clicks only work on the closed island)' }
+"$Name  CLICK-AREA=$click"
 try { $app.Kill() } catch {}; try { $red.Kill() } catch {}
 Get-Process pythonw, python -ErrorAction SilentlyContinue | Stop-Process -ErrorAction SilentlyContinue
 Start-Sleep 2
