@@ -6,7 +6,7 @@ Status words: **BUILT** (code exists and its tests pass), **VERIFIED** (run on t
 ## Three parts
 
 ```
-┌──────────────────────────── nexo (this repo) ───────────────────────────┐
+┌───────────────────────── nexo (this repo) ───────────────────────────┐
 │ Tauri (Rust) window: one see-through, frameless, always-on-top       │
 │ window at the top centre; clicks pass through except over the island │
 │ (size read from the page title "Nexo|w|h"); hide/show/quit from the  │
