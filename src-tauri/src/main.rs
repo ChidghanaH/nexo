@@ -4,8 +4,9 @@
 //   1. starts it (no console window) and reads {"port", "token"} from its first output line,
 //   2. shows the island page it serves (http://127.0.0.1:<port>/island.html#t=<token>) in a transparent window
 //      that keeps one size, so the page can morph the island smoothly (no window resizing),
-//   3. lets clicks through everywhere except over the island (the page puts the island's size in its title:
-//      "Nexo|<w>|<h>", CSS px), checking the cursor about 60 times a second,
+//   3. lets clicks through everywhere except over the island (the page puts the island's size in its document
+//      title, "Nexo|<w>|<h>" in CSS px; Tauri does not copy that to the window title, so we listen for it with
+//      on_document_title_changed), checking the cursor about 60 times a second,
 //   4. obeys "hide" / "show" / "quit" lines from Python, and quits when Python stops (and stops Python when it quits).
 // No Coucou code is used; the ideas come from our own study notes (vault knowledge-base/entries/coucou.md).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -14,7 +15,7 @@ use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdout, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tauri::{Manager, PhysicalPosition, PhysicalSize, RunEvent, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
@@ -102,8 +103,11 @@ fn place(win: &WebviewWindow) {
     let _ = win.set_position(PhysicalPosition::new(x, m.position().y));
 }
 
+/// The island's size as the page last reported it (CSS px), shared with the click-through thread.
+type IslandSize = Arc<Mutex<(f64, f64)>>;
+
 /// Clicks pass through the window except over the island (+ a small margin).
-fn click_through(win: WebviewWindow) {
+fn click_through(win: WebviewWindow, island: IslandSize) {
     std::thread::spawn(move || {
         let mut ignoring: Option<bool> = None;
         loop {
@@ -113,7 +117,7 @@ fn click_through(win: WebviewWindow) {
             else {
                 continue;
             };
-            let (iw, ih) = island_size(&win.title().unwrap_or_default());
+            let (iw, ih) = *island.lock().unwrap();
             let (iw, ih, m) = (iw * k, ih * k, HIT_MARGIN * k);
             let left = pos.x as f64 + (size.width as f64 - iw) / 2.0;
             let top = pos.y as f64;
@@ -173,7 +177,17 @@ fn main() {
             let show_early = std::env::var_os("NEXO_SHOW_EARLY").is_some();
             let click_through_on = std::env::var_os("NEXO_NO_CLICK_THROUGH").is_none();
             let url: tauri::Url = format!("http://127.0.0.1:{port}/island.html#t={token}").parse()?;
+            let island: IslandSize = Arc::new(Mutex::new(CLOSED));
+            let size_from_page = island.clone();
             let win = WebviewWindowBuilder::new(app, "island", WebviewUrl::External(url))
+                .on_document_title_changed(move |_win, title| {
+                    let new = island_size(&title);
+                    let mut cur = size_from_page.lock().unwrap();
+                    if *cur != new {
+                        *cur = new;
+                        log(&format!("island size {}x{}", new.0, new.1)); // only on a change (open, close, peek)
+                    }
+                })
                 .title("Nexo")
                 .inner_size(WINDOW_W, WINDOW_H)
                 .resizable(false)
@@ -191,7 +205,7 @@ fn main() {
             }
             win.show()?;
             if click_through_on {
-                click_through(win.clone());
+                click_through(win.clone(), island);
             }
             listen(app.handle().clone(), win, lines);
             *app.state::<Brain>().0.lock().unwrap() = Some(child);
