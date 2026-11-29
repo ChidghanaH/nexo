@@ -1,0 +1,218 @@
+// Nexo: our desktop island. One see-through, frameless, always-on-top window at the top centre of the screen.
+//
+// The brain is the vault's Python server (hub-buddy/scripts/nexo_server.py). This app:
+//   1. starts it (no console window) and reads {"port", "token"} from its first output line,
+//   2. shows the island page it serves (http://127.0.0.1:<port>/island.html#t=<token>) in a transparent window
+//      that keeps one size, so the page can morph the island smoothly (no window resizing),
+//   3. lets clicks through everywhere except over the island (the page puts the island's size in its title:
+//      "Nexo|<w>|<h>", CSS px), checking the cursor about 60 times a second,
+//   4. obeys "hide" / "show" / "quit" lines from Python, and quits when Python stops (and stops Python when it quits).
+// No Coucou code is used; the ideas come from our own study notes (vault knowledge-base/entries/coucou.md).
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::fs::OpenOptions;
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use tauri::{Manager, PhysicalPosition, PhysicalSize, RunEvent, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+
+/// The fixed window, in CSS px: the largest island (island_web.WINDOW in the vault).
+const WINDOW_W: f64 = 680.0;
+const WINDOW_H: f64 = 460.0;
+/// The closed island, used until the page reports a size.
+const CLOSED: (f64, f64) = (150.0, 38.0);
+/// Clicks are taken a little before the cursor reaches the island's edge.
+const HIT_MARGIN: f64 = 6.0;
+
+struct Brain(Mutex<Option<Child>>);
+
+fn home() -> PathBuf {
+    std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap_or_default()
+}
+
+fn log(msg: &str) {
+    let dir = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(home).join("Nexo");
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(dir.join("app.log")) {
+        let _ = writeln!(f, "{:?} {msg}", std::time::SystemTime::now());
+    }
+}
+
+/// The project Nexo watches: first argument, else NEXO_PROJECT, else the one nexo_setup.py recorded.
+fn project() -> Option<String> {
+    if let Some(a) = std::env::args().nth(1) {
+        return Some(a);
+    }
+    if let Ok(p) = std::env::var("NEXO_PROJECT") {
+        return Some(p);
+    }
+    let rec = std::fs::read_to_string(home().join(".claude").join("nexo-installed.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&rec).ok()?;
+    v.get("nexo_project")?.as_str().map(String::from)
+}
+
+fn vault() -> PathBuf {
+    std::env::var_os("NEXO_VAULT").map(PathBuf::from).unwrap_or_else(|| home().join(".claude").join("skills"))
+}
+
+/// Start the Python brain without a console window; pythonw first, then the py launcher.
+fn start_brain(script: &PathBuf, project: &str) -> std::io::Result<Child> {
+    let attempts: [(&str, &[&str]); 2] = [("pythonw", &[]), ("pyw", &["-3"])];
+    let mut last = None;
+    for (exe, pre) in attempts {
+        let mut cmd = Command::new(exe);
+        cmd.args(pre).arg(script).arg(project).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        match cmd.spawn() {
+            Ok(child) => return Ok(child),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap())
+}
+
+/// "Nexo|680|210" -> (680, 210); anything else -> the closed island.
+fn island_size(title: &str) -> (f64, f64) {
+    let mut parts = title.split('|');
+    if parts.next() != Some("Nexo") {
+        return CLOSED;
+    }
+    match (parts.next().and_then(|w| w.parse().ok()), parts.next().and_then(|h| h.parse().ok())) {
+        (Some(w), Some(h)) if w > 0.0 && h > 0.0 => (w, h),
+        _ => CLOSED,
+    }
+}
+
+/// Fix the window at its one size, centred at the top of the main display (real pixels, the display's scale).
+fn place(win: &WebviewWindow) {
+    let Ok(Some(m)) = win.primary_monitor() else { return };
+    let k = m.scale_factor();
+    let (w, h) = ((WINDOW_W * k).round() as u32, (WINDOW_H * k).round() as u32);
+    let x = m.position().x + (m.size().width as i32 - w as i32) / 2;
+    let _ = win.set_size(PhysicalSize::new(w, h));
+    let _ = win.set_position(PhysicalPosition::new(x, m.position().y));
+}
+
+/// Clicks pass through the window except over the island (+ a small margin).
+fn click_through(win: WebviewWindow) {
+    std::thread::spawn(move || {
+        let mut ignoring: Option<bool> = None;
+        loop {
+            std::thread::sleep(Duration::from_millis(16));
+            let (Ok(cur), Ok(pos), Ok(size), Ok(k)) =
+                (win.cursor_position(), win.outer_position(), win.outer_size(), win.scale_factor())
+            else {
+                continue;
+            };
+            let (iw, ih) = island_size(&win.title().unwrap_or_default());
+            let (iw, ih, m) = (iw * k, ih * k, HIT_MARGIN * k);
+            let left = pos.x as f64 + (size.width as f64 - iw) / 2.0;
+            let top = pos.y as f64;
+            let inside = cur.x >= left - m && cur.x <= left + iw + m && cur.y >= top - m && cur.y <= top + ih + m;
+            if ignoring != Some(!inside) {
+                let _ = win.set_ignore_cursor_events(!inside);
+                ignoring = Some(!inside);
+            }
+        }
+    });
+}
+
+/// Requests from Python, one per line; Python ending means Nexo stops.
+fn listen(app: tauri::AppHandle, win: WebviewWindow, lines: std::io::Lines<BufReader<ChildStdout>>) {
+    std::thread::spawn(move || {
+        for line in lines {
+            match line.as_deref().map(str::trim) {
+                Ok("hide") => {
+                    let _ = win.hide();
+                }
+                Ok("show") => {
+                    let _ = win.show();
+                }
+                Ok("quit") => break,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        log("the brain stopped or asked to quit; Nexo closes");
+        app.exit(0);
+    });
+}
+
+fn main() {
+    let app = tauri::Builder::default()
+        .manage(Brain(Mutex::new(None)))
+        .setup(|app| {
+            let Some(project) = project() else {
+                log("no project: run nexo_setup.py install <folder> first, or start Nexo with the folder");
+                std::process::exit(2);
+            };
+            let script = vault().join("hub-buddy").join("scripts").join("nexo_server.py");
+            let mut child = match start_brain(&script, &project) {
+                Ok(c) => c,
+                Err(e) => {
+                    log(&format!("could not start Python (pythonw / pyw): {e}"));
+                    std::process::exit(3);
+                }
+            };
+            let mut lines = BufReader::new(child.stdout.take().expect("piped")).lines();
+            let first = lines.next().and_then(Result::ok).unwrap_or_default();
+            let v: serde_json::Value = serde_json::from_str(&first).unwrap_or_default();
+            let (Some(port), Some(token)) = (v.get("port").and_then(|p| p.as_u64()), v.get("token").and_then(|t| t.as_str()))
+            else {
+                log(&format!("the brain did not start: {first}"));
+                let _ = child.kill();
+                std::process::exit(4);
+            };
+            let url: tauri::Url = format!("http://127.0.0.1:{port}/island.html#t={token}").parse()?;
+            let win = WebviewWindowBuilder::new(app, "island", WebviewUrl::External(url))
+                .title("Nexo")
+                .inner_size(WINDOW_W, WINDOW_H)
+                .resizable(false)
+                .decorations(false)
+                .transparent(true)
+                .shadow(false)
+                .always_on_top(true)
+                .skip_taskbar(true)
+                .focused(false)
+                .visible(false)
+                .build()?;
+            place(&win);
+            let _ = win.set_ignore_cursor_events(true);
+            win.show()?;
+            click_through(win.clone());
+            listen(app.handle().clone(), win, lines);
+            *app.state::<Brain>().0.lock().unwrap() = Some(child);
+            log(&format!("Nexo started for {project} on port {port}"));
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("Nexo could not start");
+    app.run(|handle, event| {
+        if let RunEvent::Exit = event {
+            if let Some(mut child) = handle.state::<Brain>().0.lock().unwrap().take() {
+                let _ = child.kill(); // closing our end of its input would stop it too; this is quicker
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn title_gives_the_island_size() {
+        assert_eq!(island_size("Nexo|680|210"), (680.0, 210.0));
+        assert_eq!(island_size("Nexo"), CLOSED);
+        assert_eq!(island_size("Nexo|abc|1"), CLOSED);
+        assert_eq!(island_size("Other|680|210"), CLOSED);
+        assert_eq!(island_size("Nexo|0|0"), CLOSED);
+    }
+}

@@ -1,0 +1,16 @@
+# Nexo
+
+Our desktop island for Windows: a small black island at the top centre of the screen that watches Claude Code,
+answers permission requests and chats, with smooth iOS-like motion in a truly see-through window.
+
+- **This repo:** only the window (Tauri: Rust + Microsoft WebView2). It starts Nexo's brain from the skills vault
+  (`%USERPROFILE%\.claude\skills\hub-buddy\scripts\nexo_server.py <project>`) and shows the island page it serves.
+  Updating the vault (`git pull`) updates the island page without a new app build.
+- **Built on GitHub Actions only**, after `cargo audit`, the licence check and tests. Every build of `main` is a
+  release with the installer: `gh release download --repo ChidghanaH/nexo --pattern "*.exe"`.
+  No admin rights needed to install.
+- **Security:** every package pinned in `src-tauri/Cargo.lock`; owner-approved exception and conditions in the
+  vault, `security-audits/tauri-decision-2026-11-26.md`. No code from Coucou; only our own study notes.
+- **Logs:** `%LOCALAPPDATA%\Nexo\app.log` (this app) and `<project>\.hub\nexo-edge.log` (the brain).
+
+Project folder: the first argument, else `NEXO_PROJECT`, else the one `nexo_setup.py install` recorded.
