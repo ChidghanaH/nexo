@@ -41,7 +41,9 @@ fn log(msg: &str) {
     }
 }
 
-/// The project Nexo watches: first argument, else NEXO_PROJECT, else the one nexo_setup.py recorded.
+/// The project Nexo opens on: first argument, else NEXO_PROJECT, else the one nexo_setup.py recorded.
+/// None is fine: the brain then opens on the project chosen last time, or Nexo's own home. It watches every
+/// registered project either way.
 fn project() -> Option<String> {
     if let Some(a) = std::env::args().nth(1) {
         return Some(a);
@@ -59,12 +61,12 @@ fn vault() -> PathBuf {
 }
 
 /// Start the Python brain without a console window; pythonw first, then the py launcher.
-fn start_brain(script: &PathBuf, project: &str) -> std::io::Result<Child> {
+fn start_brain(script: &PathBuf, project: Option<&str>) -> std::io::Result<Child> {
     let attempts: [(&str, &[&str]); 2] = [("pythonw", &[]), ("pyw", &["-3"])];
     let mut last = None;
     for (exe, pre) in attempts {
         let mut cmd = Command::new(exe);
-        cmd.args(pre).arg(script).arg(project).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        cmd.args(pre).arg(script).args(project).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -149,12 +151,9 @@ fn main() {
     let app = tauri::Builder::default()
         .manage(Brain(Mutex::new(None)))
         .setup(|app| {
-            let Some(project) = project() else {
-                log("no project: run nexo_setup.py install <folder> first, or start Nexo with the folder");
-                std::process::exit(2);
-            };
+            let project = project();
             let script = vault().join("hub-buddy").join("scripts").join("nexo_server.py");
-            let mut child = match start_brain(&script, &project) {
+            let mut child = match start_brain(&script, project.as_deref()) {
                 Ok(c) => c,
                 Err(e) => {
                     log(&format!("could not start Python (pythonw / pyw): {e}"));
@@ -170,6 +169,9 @@ fn main() {
                 let _ = child.kill();
                 std::process::exit(4);
             };
+            // Test switches for the build's visual test (ci/visual-test.ps1); off in normal use.
+            let show_early = std::env::var_os("NEXO_SHOW_EARLY").is_some();
+            let click_through_on = std::env::var_os("NEXO_NO_CLICK_THROUGH").is_none();
             let url: tauri::Url = format!("http://127.0.0.1:{port}/island.html#t={token}").parse()?;
             let win = WebviewWindowBuilder::new(app, "island", WebviewUrl::External(url))
                 .title("Nexo")
@@ -181,15 +183,19 @@ fn main() {
                 .always_on_top(true)
                 .skip_taskbar(true)
                 .focused(false)
-                .visible(false)
+                .visible(show_early)
                 .build()?;
             place(&win);
-            let _ = win.set_ignore_cursor_events(true);
+            if click_through_on {
+                let _ = win.set_ignore_cursor_events(true);
+            }
             win.show()?;
-            click_through(win.clone());
+            if click_through_on {
+                click_through(win.clone());
+            }
             listen(app.handle().clone(), win, lines);
             *app.state::<Brain>().0.lock().unwrap() = Some(child);
-            log(&format!("Nexo started for {project} on port {port}"));
+            log(&format!("Nexo started ({}) on port {port}", project.as_deref().unwrap_or("all projects, last choice")));
             Ok(())
         })
         .build(tauri::generate_context!())
