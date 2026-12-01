@@ -95,6 +95,12 @@ jobs:
           ./ci/visual-test.ps1 -Exe $exe -Name "2-no-click-through" -Env "NEXO_NO_CLICK_THROUGH=1"
           ./ci/visual-test.ps1 -Exe $exe -Name "3-shown-at-start" -Env "NEXO_SHOW_EARLY=1"
 
+      # The full Nexo window: the stand-in brain asks for it, the app must log that it opened. Report only for now.
+      - name: App window test (the full window opens)
+        continue-on-error: true
+        shell: pwsh
+        run: ./ci/app-window-test.ps1 -Exe "src-tauri/target/release/nexo.exe"
+
       # The screenshots, to see what the test saw (artifacts of a public repo do not use the private storage quota).
       - name: Screenshots of the see-through test
         if: always()

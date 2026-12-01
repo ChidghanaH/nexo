@@ -4,6 +4,7 @@ reports a bigger island (300x200, like opening the panel) in its title, so the t
 (that is what decides where clicks are taken)."""
 import http.server
 import json
+import os
 import secrets
 import sys
 import threading
@@ -30,6 +31,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
 threading.Thread(target=server.serve_forever, daemon=True).start()
 print(json.dumps({"port": server.server_address[1], "token": secrets.token_urlsafe(8)}), flush=True)
+if os.environ.get("NEXO_STUB_OPEN_APP"):  # the build test for the full window: ask for it like the island's button does
+    threading.Timer(3, lambda: print("open_app", flush=True)).start()
 try:
     while sys.stdin.read(1024):
         pass
