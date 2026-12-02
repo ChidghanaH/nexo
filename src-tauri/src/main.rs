@@ -7,7 +7,9 @@
 //   3. lets clicks through everywhere except over the island (the page puts the island's size in its document
 //      title, "Nexo|<w>|<h>" in CSS px; Tauri does not copy that to the window title, so we listen for it with
 //      on_document_title_changed), checking the cursor about 60 times a second,
-//   4. obeys "hide" / "show" / "quit" lines from Python, and quits when Python stops (and stops Python when it quits).
+//   4. obeys "hide" / "show" / "open_app" / "quit" lines from Python ("open_app" opens the full Nexo window, a normal
+//      resizable window on /app.html of the same local server), and quits when Python stops (and stops Python when it
+//      quits).
 // No Coucou code is used; the ideas come from our own study notes (vault knowledge-base/entries/coucou.md).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -130,8 +132,36 @@ fn click_through(win: WebviewWindow, island: IslandSize) {
     });
 }
 
+/// The full Nexo window's address: the same local server and token as the island, page /app.html.
+fn app_url(port: u64, token: &str) -> String {
+    format!("http://127.0.0.1:{port}/app.html#t={token}")
+}
+
+/// Show the full Nexo window, opening it the first time (and again after the owner closed it). The island stays.
+fn open_app(app: &tauri::AppHandle, url: &tauri::Url) {
+    if let Some(w) = app.get_webview_window("app") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+        log("app window shown");
+        return;
+    }
+    match WebviewWindowBuilder::new(app, "app", WebviewUrl::External(url.clone()))
+        .title("Nexo")
+        .inner_size(1180.0, 760.0)
+        .min_inner_size(900.0, 600.0)
+        .resizable(true)
+        .decorations(true)
+        .center()
+        .build()
+    {
+        Ok(_) => log("app window opened"),
+        Err(e) => log(&format!("could not open the app window: {e}")),
+    }
+}
+
 /// Requests from Python, one per line; Python ending means Nexo stops.
-fn listen(app: tauri::AppHandle, win: WebviewWindow, lines: std::io::Lines<BufReader<ChildStdout>>) {
+fn listen(app: tauri::AppHandle, win: WebviewWindow, lines: std::io::Lines<BufReader<ChildStdout>>, app_page: tauri::Url) {
     std::thread::spawn(move || {
         for line in lines {
             match line.as_deref().map(str::trim) {
@@ -141,6 +171,7 @@ fn listen(app: tauri::AppHandle, win: WebviewWindow, lines: std::io::Lines<BufRe
                 Ok("show") => {
                     let _ = win.show();
                 }
+                Ok("open_app") => open_app(&app, &app_page),
                 Ok("quit") => break,
                 Ok(_) => {}
                 Err(_) => break,
@@ -207,7 +238,8 @@ fn main() {
             if click_through_on {
                 click_through(win.clone(), island);
             }
-            listen(app.handle().clone(), win, lines);
+            let app_page: tauri::Url = app_url(port, token).parse()?;
+            listen(app.handle().clone(), win, lines, app_page);
             *app.state::<Brain>().0.lock().unwrap() = Some(child);
             log(&format!("Nexo started ({}) on port {port}", project.as_deref().unwrap_or("all projects, last choice")));
             Ok(())
@@ -226,6 +258,12 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_window_uses_the_same_server_and_token() {
+        assert_eq!(app_url(51234, "abc"), "http://127.0.0.1:51234/app.html#t=abc");
+        assert!(app_url(1, "t").parse::<tauri::Url>().is_ok());
+    }
 
     #[test]
     fn title_gives_the_island_size() {
