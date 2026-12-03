@@ -9,7 +9,10 @@
 //      on_document_title_changed), checking the cursor about 60 times a second,
 //   4. obeys "hide" / "show" / "open_app" / "quit" lines from Python ("open_app" opens the full Nexo window, a normal
 //      resizable window on /app.html of the same local server), and quits when Python stops (and stops Python when it
-//      quits).
+//      quits),
+//   5. opens the full window at start and keeps the island out of its way, as the owner chose in Settings
+//      (<Nexo home>/settings.json "ui"): the island fades out while the window is open and comes back when it is
+//      minimised or closed. One island and one full window at most; a newer change cancels one still fading.
 // No Coucou code is used; the ideas come from our own study notes (vault knowledge-base/entries/coucou.md).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -17,10 +20,11 @@ use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tauri::{Manager, PhysicalPosition, PhysicalSize, RunEvent, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::{Manager, PhysicalPosition, PhysicalSize, RunEvent, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 
 /// The fixed window, in CSS px: the largest island (island_web.WINDOW in the vault).
 const WINDOW_W: f64 = 680.0;
@@ -36,10 +40,18 @@ fn home() -> PathBuf {
     std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap_or_default()
 }
 
+/// The app's log (%LOCALAPPDATA%\Nexo\app.log): events only, never tokens or message text. Kept small: at 512 KB it
+/// moves to app.log.1 (replacing the older one) and a new one starts.
+const LOG_MAX: u64 = 512 * 1024;
+
 fn log(msg: &str) {
     let dir = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(home).join("Nexo");
     let _ = std::fs::create_dir_all(&dir);
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(dir.join("app.log")) {
+    let path = dir.join("app.log");
+    if std::fs::metadata(&path).map(|m| m.len() > LOG_MAX).unwrap_or(false) {
+        let _ = std::fs::rename(&path, dir.join("app.log.1"));
+    }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "{:?} {msg}", std::time::SystemTime::now());
     }
 }
@@ -61,6 +73,163 @@ fn project() -> Option<String> {
 
 fn vault() -> PathBuf {
     std::env::var_os("NEXO_VAULT").map(PathBuf::from).unwrap_or_else(|| home().join(".claude").join("skills"))
+}
+
+/// Nexo's own place (the brain's nexo_paths.home()): NEXO_HOME, else ~/.claude/nexo-home.
+fn nexo_home() -> PathBuf {
+    std::env::var_os("NEXO_HOME").filter(|v| !v.is_empty()).map(PathBuf::from)
+        .unwrap_or_else(|| home().join(".claude").join("nexo-home"))
+}
+
+/// The owner's window and island choices (Settings in the Nexo window, saved by the brain under "ui").
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Prefs {
+    island_enabled: bool,
+    auto_hide: bool,
+    show_when_minimised: bool,
+    animations: bool,
+    open_main_on_start: bool,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Prefs { island_enabled: true, auto_hide: true, show_when_minimised: true, animations: true, open_main_on_start: true }
+    }
+}
+
+/// The choices in a settings.json text; anything missing or unreadable keeps its default.
+fn prefs_from(text: &str) -> Prefs {
+    let d = Prefs::default();
+    let v: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
+    let b = |k: &str, def: bool| v.get("ui").and_then(|u| u.get(k)).and_then(|x| x.as_bool()).unwrap_or(def);
+    Prefs {
+        island_enabled: b("island_enabled", d.island_enabled),
+        auto_hide: b("island_auto_hide", d.auto_hide),
+        show_when_minimised: b("island_show_when_minimised", d.show_when_minimised),
+        animations: b("island_animations", d.animations),
+        open_main_on_start: b("open_main_on_start", d.open_main_on_start),
+    }
+}
+
+/// Read at every change, so a new choice applies the next time the window opens, closes or is minimised.
+fn prefs() -> Prefs {
+    std::fs::read_to_string(nexo_home().join("settings.json")).map(|t| prefs_from(&t)).unwrap_or_default()
+}
+
+/// The full Nexo window, as far as the island cares.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AppWin {
+    Shown,
+    Minimised,
+    Closed,
+}
+
+impl AppWin {
+    fn word(self) -> &'static str {
+        match self {
+            AppWin::Shown => "open",
+            AppWin::Minimised => "minimised",
+            AppWin::Closed => "closed",
+        }
+    }
+}
+
+/// Whether the island should be on screen. Closed window: always (if enabled), so Nexo is never invisible.
+fn island_wanted(app: AppWin, p: &Prefs) -> bool {
+    if !p.island_enabled {
+        return false;
+    }
+    match app {
+        AppWin::Shown => !p.auto_hide,
+        AppWin::Minimised => p.show_when_minimised || !p.auto_hide,
+        AppWin::Closed => true,
+    }
+}
+
+/// With the island switched off, closing the full window quits Nexo (nothing would be left on screen).
+fn quit_on_close(p: &Prefs) -> bool {
+    !p.island_enabled
+}
+
+const FADE_MS: u64 = 180;
+// The fade runs on the island page's body (the page's own transforms are on #island and inside it).
+const FADE_OUT: &str = "document.body.style.transition='opacity .18s ease, transform .18s ease';\
+document.body.style.opacity='0';document.body.style.transform='translateY(-14px)';";
+const FADE_FROM: &str = "document.body.style.transition='none';document.body.style.opacity='0';\
+document.body.style.transform='translateY(-14px)';";
+const FADE_IN: &str = "requestAnimationFrame(()=>requestAnimationFrame(()=>{\
+document.body.style.transition='opacity .18s ease, transform .18s ease';\
+document.body.style.opacity='1';document.body.style.transform='none';}));";
+const NO_FADE: &str = "document.body.style.transition='none';document.body.style.opacity='1';document.body.style.transform='none';";
+
+/// The island window and its show/hide state. A newer request cancels a hide still fading (generation counter).
+#[derive(Clone)]
+struct Island {
+    win: WebviewWindow,
+    gen: Arc<AtomicU64>,
+    last: Arc<Mutex<Option<AppWin>>>,
+}
+
+impl Island {
+    fn hide(&self, animate: bool) {
+        let g = self.gen.fetch_add(1, Ordering::SeqCst) + 1;
+        if !self.win.is_visible().unwrap_or(false) {
+            return;
+        }
+        if !animate {
+            let _ = self.win.hide();
+            let _ = self.win.eval(NO_FADE);
+            return;
+        }
+        let _ = self.win.eval(FADE_OUT);
+        let me = self.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(FADE_MS + 30));
+            if me.gen.load(Ordering::SeqCst) == g {
+                let _ = me.win.hide();
+                let _ = me.win.eval(NO_FADE); // ready for the next show
+            }
+        });
+    }
+
+    fn show(&self, animate: bool) {
+        self.gen.fetch_add(1, Ordering::SeqCst);
+        let _ = self.win.eval(if animate { FADE_FROM } else { NO_FADE });
+        let _ = self.win.show();
+        if animate {
+            let _ = self.win.eval(FADE_IN);
+        }
+    }
+}
+
+fn app_state(app: &tauri::AppHandle) -> AppWin {
+    match app.get_webview_window("app") {
+        None => AppWin::Closed,
+        Some(w) if w.is_minimized().unwrap_or(false) => AppWin::Minimised,
+        Some(w) if w.is_visible().unwrap_or(false) => AppWin::Shown,
+        Some(_) => AppWin::Closed,
+    }
+}
+
+/// Put the island where the owner's choices say, for the window's state. Acts only when that state changed
+/// (resizing the window sends many events), unless forced.
+fn sync_island(app: &tauri::AppHandle, now: AppWin, force: bool) {
+    let Some(island) = app.try_state::<Island>().map(|s| s.inner().clone()) else { return };
+    {
+        let mut last = island.last.lock().unwrap();
+        if !force && *last == Some(now) {
+            return;
+        }
+        *last = Some(now);
+    }
+    let p = prefs();
+    let want = island_wanted(now, &p);
+    if want {
+        island.show(p.animations);
+    } else {
+        island.hide(p.animations);
+    }
+    log(&format!("island {} (app window {})", if want { "shown" } else { "hidden" }, now.word()));
 }
 
 /// Start the Python brain without a console window; pythonw first, then the py launcher.
@@ -144,6 +313,7 @@ fn open_app(app: &tauri::AppHandle, url: &tauri::Url) {
         let _ = w.show();
         let _ = w.set_focus();
         log("app window shown");
+        sync_island(app, AppWin::Shown, false);
         return;
     }
     match WebviewWindowBuilder::new(app, "app", WebviewUrl::External(url.clone()))
@@ -155,7 +325,25 @@ fn open_app(app: &tauri::AppHandle, url: &tauri::Url) {
         .center()
         .build()
     {
-        Ok(_) => log("app window opened"),
+        Ok(w) => {
+            log("app window opened");
+            let handle = app.clone();
+            let me = w.clone();
+            w.on_window_event(move |event| match event {
+                // Minimising, restoring and resizing all arrive as Resized; the state decides.
+                WindowEvent::Resized(_) | WindowEvent::Focused(true) => {
+                    let now = if me.is_minimized().unwrap_or(false) { AppWin::Minimised } else { AppWin::Shown };
+                    sync_island(&handle, now, false);
+                }
+                WindowEvent::CloseRequested { .. } if quit_on_close(&prefs()) => {
+                    log("app window closed with the island switched off; Nexo closes");
+                    handle.exit(0);
+                }
+                WindowEvent::Destroyed => sync_island(&handle, AppWin::Closed, false),
+                _ => {}
+            });
+            sync_island(app, AppWin::Shown, false);
+        }
         Err(e) => log(&format!("could not open the app window: {e}")),
     }
 }
@@ -168,9 +356,7 @@ fn listen(app: tauri::AppHandle, win: WebviewWindow, lines: std::io::Lines<BufRe
                 Ok("hide") => {
                     let _ = win.hide();
                 }
-                Ok("show") => {
-                    let _ = win.show();
-                }
+                Ok("show") => sync_island(&app, app_state(&app), true), // the owner's choices still apply
                 Ok("open_app") => open_app(&app, &app_page),
                 Ok("quit") => break,
                 Ok(_) => {}
@@ -234,11 +420,18 @@ fn main() {
             if click_through_on {
                 let _ = win.set_ignore_cursor_events(true);
             }
-            win.show()?;
             if click_through_on {
                 click_through(win.clone(), island);
             }
+            app.manage(Island { win: win.clone(), gen: Arc::new(AtomicU64::new(0)), last: Arc::new(Mutex::new(None)) });
             let app_page: tauri::Url = app_url(port, token).parse()?;
+            let p = prefs();
+            // Nexo is never invisible: with the island off, the full window opens whatever the other choice says.
+            if p.open_main_on_start || !p.island_enabled {
+                open_app(app.handle(), &app_page);
+            } else {
+                sync_island(app.handle(), AppWin::Closed, true);
+            }
             listen(app.handle().clone(), win, lines, app_page);
             *app.state::<Brain>().0.lock().unwrap() = Some(child);
             log(&format!("Nexo started ({}) on port {port}", project.as_deref().unwrap_or("all projects, last choice")));
@@ -263,6 +456,33 @@ mod tests {
     fn app_window_uses_the_same_server_and_token() {
         assert_eq!(app_url(51234, "abc"), "http://127.0.0.1:51234/app.html#t=abc");
         assert!(app_url(1, "t").parse::<tauri::Url>().is_ok());
+    }
+
+    #[test]
+    fn choices_are_read_with_safe_defaults() {
+        assert_eq!(prefs_from(""), Prefs::default());
+        assert_eq!(prefs_from("not json"), Prefs::default());
+        assert_eq!(prefs_from(r#"{"ui": {"island_auto_hide": "yes"}}"#), Prefs::default()); // wrong type: default
+        let p = prefs_from(r#"{"local": {}, "ui": {"island_enabled": false, "island_animations": false, "open_main_on_start": false}}"#);
+        assert!(!p.island_enabled && !p.animations && !p.open_main_on_start && p.auto_hide && p.show_when_minimised);
+    }
+
+    #[test]
+    fn island_follows_the_window() {
+        let d = Prefs::default();
+        assert!(!island_wanted(AppWin::Shown, &d)); // default: out of the way while the window is open
+        assert!(island_wanted(AppWin::Minimised, &d));
+        assert!(island_wanted(AppWin::Closed, &d));
+        let stay = Prefs { auto_hide: false, ..d };
+        assert!(island_wanted(AppWin::Shown, &stay));
+        let not_on_minimise = Prefs { show_when_minimised: false, ..d };
+        assert!(!island_wanted(AppWin::Minimised, &not_on_minimise));
+        assert!(island_wanted(AppWin::Closed, &not_on_minimise)); // closed: always back, Nexo is never invisible
+        let off = Prefs { island_enabled: false, ..d };
+        for s in [AppWin::Shown, AppWin::Minimised, AppWin::Closed] {
+            assert!(!island_wanted(s, &off));
+        }
+        assert!(quit_on_close(&off) && !quit_on_close(&d));
     }
 
     #[test]
