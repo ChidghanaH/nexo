@@ -49,6 +49,10 @@ $psi = New-Object Diagnostics.ProcessStartInfo $Exe
 $psi.UseShellExecute = $false
 $psi.Environment['NEXO_VAULT'] = (Resolve-Path (Join-Path $PSScriptRoot 'stub-vault')).Path
 $psi.Environment['NEXO_PROJECT'] = $PSScriptRoot
+# Its own Nexo home with the full window off at start: this test looks at the island alone.
+$nexoHome = Join-Path ([IO.Path]::GetTempPath()) "nexo-visual-$Name"; New-Item -ItemType Directory -Force $nexoHome | Out-Null
+[IO.File]::WriteAllText((Join-Path $nexoHome 'settings.json'), '{"ui": {"open_main_on_start": false}}')   # no BOM
+$psi.Environment['NEXO_HOME'] = $nexoHome
 foreach ($e in $Env) { $k, $v = $e -split '=', 2; $psi.Environment[$k] = $v }
 Remove-Item (Join-Path $env:LOCALAPPDATA 'Nexo\app.log') -ErrorAction SilentlyContinue   # each variant reads only its own log
 $app = [Diagnostics.Process]::Start($psi)
