@@ -7,6 +7,7 @@
 # Prints APP-WINDOW=PASS or APP-WINDOW=FAIL <reasons> and exits 1 on failure.
 param([string]$Exe)
 $ErrorActionPreference = 'Stop'
+trap { "APP-WINDOW=FAIL the test script itself broke: $_"; exit 1 }   # a broken script must never look like a pass
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 Add-Type @'
 using System; using System.Collections.Generic; using System.Runtime.InteropServices;
@@ -51,7 +52,7 @@ function Start-Nexo($name, $settings) {
   [Diagnostics.Process]::Start($psi)
 }
 function App-Window($proc) {                                          # the full window is the wide one (island: 680 px CSS)
-  W::Of([uint32]$proc.Id) | Sort-Object { W::Width $_ } -Descending | Select-Object -First 1
+  [W]::Of([uint32]$proc.Id) | Sort-Object { [W]::Width($_) } -Descending | Select-Object -First 1
 }
 
 # ---- run 1: defaults ----
