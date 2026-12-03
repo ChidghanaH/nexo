@@ -76,6 +76,10 @@ $log = Join-Path $env:LOCALAPPDATA 'Nexo\app.log'
 $sizes = if (Test-Path $log) { Select-String -Path $log -Pattern 'island size (\d+)x(\d+)' | Select-Object -Last 3 | ForEach-Object { $_.Line } } else { @() }
 $click = if ($sizes -match 'island size 300x200') { 'PASS' } else { 'FAIL (the app never received the page''s island size: clicks only work on the closed island)' }
 "$Name  CLICK-AREA=$click"
+if ($result -ne 'PASS' -or $click -ne 'PASS') {                     # a failure must be explainable: show what the app did
+  "$Name  app.log:"; if (Test-Path $log) { Get-Content $log | Select-Object -Last 12 | ForEach-Object { "    $_" } } else { "    (no log: the app did not start)" }
+  "$Name  app still running: $(-not $app.HasExited)"
+}
 try { $app.Kill() } catch {}; try { $red.Kill() } catch {}
 Get-Process pythonw, python -ErrorAction SilentlyContinue | Stop-Process -ErrorAction SilentlyContinue
 Start-Sleep 2

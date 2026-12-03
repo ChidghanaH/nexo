@@ -153,14 +153,14 @@ fn quit_on_close(p: &Prefs) -> bool {
 
 const FADE_MS: u64 = 180;
 // The fade runs on the island page's body (the page's own transforms are on #island and inside it).
-const FADE_OUT: &str = "document.body.style.transition='opacity .18s ease, transform .18s ease';\
-document.body.style.opacity='0';document.body.style.transform='translateY(-14px)';";
-const FADE_FROM: &str = "document.body.style.transition='none';document.body.style.opacity='0';\
-document.body.style.transform='translateY(-14px)';";
-const FADE_IN: &str = "requestAnimationFrame(()=>requestAnimationFrame(()=>{\
-document.body.style.transition='opacity .18s ease, transform .18s ease';\
-document.body.style.opacity='1';document.body.style.transform='none';}));";
-const NO_FADE: &str = "document.body.style.transition='none';document.body.style.opacity='1';document.body.style.transform='none';";
+const FADE_OUT: &str = "document.body&&(document.body.style.transition='opacity .18s ease, transform .18s ease',\
+document.body.style.opacity='0',document.body.style.transform='translateY(-14px)');";
+// One script that always ends visible: start state, a forced layout, then the target. Two separate scripts could run in
+// the wrong order while the page loads and leave the island fully transparent (seen as an intermittent CI failure).
+const FADE_IN: &str = "(()=>{const b=document.body;if(!b)return;b.style.transition='none';b.style.opacity='0';\
+b.style.transform='translateY(-14px)';void b.offsetWidth;b.style.transition='opacity .18s ease, transform .18s ease';\
+b.style.opacity='1';b.style.transform='none';})()";
+const NO_FADE: &str = "document.body&&(document.body.style.transition='none',document.body.style.opacity='1',document.body.style.transform='none');";
 
 /// The island window and its show/hide state. A newer request cancels a hide still fading (generation counter).
 #[derive(Clone)]
@@ -168,6 +168,8 @@ struct Island {
     win: WebviewWindow,
     gen: Arc<AtomicU64>,
     last: Arc<Mutex<Option<AppWin>>>,
+    /// The first show at start is never animated: the page may still be loading.
+    shown_once: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Island {
@@ -194,11 +196,9 @@ impl Island {
 
     fn show(&self, animate: bool) {
         self.gen.fetch_add(1, Ordering::SeqCst);
-        let _ = self.win.eval(if animate { FADE_FROM } else { NO_FADE });
+        let first = !self.shown_once.swap(true, Ordering::SeqCst);
         let _ = self.win.show();
-        if animate {
-            let _ = self.win.eval(FADE_IN);
-        }
+        let _ = self.win.eval(if animate && !first { FADE_IN } else { NO_FADE });
     }
 }
 
@@ -423,7 +423,8 @@ fn main() {
             if click_through_on {
                 click_through(win.clone(), island);
             }
-            app.manage(Island { win: win.clone(), gen: Arc::new(AtomicU64::new(0)), last: Arc::new(Mutex::new(None)) });
+            app.manage(Island { win: win.clone(), gen: Arc::new(AtomicU64::new(0)), last: Arc::new(Mutex::new(None)),
+                                shown_once: Arc::new(std::sync::atomic::AtomicBool::new(false)) });
             let app_page: tauri::Url = app_url(port, token).parse()?;
             let p = prefs();
             // Nexo is never invisible: with the island off, the full window opens whatever the other choice says.
@@ -483,6 +484,16 @@ mod tests {
             assert!(!island_wanted(s, &off));
         }
         assert!(quit_on_close(&off) && !quit_on_close(&d));
+    }
+
+    #[test]
+    fn fade_scripts_always_end_visible() {
+        // Whatever order they run in, the last script that shows the island leaves it fully visible.
+        for js in [FADE_IN, NO_FADE] {
+            let last_opacity = js.rfind("opacity='").map(|i| &js[i + 9..i + 10]);
+            assert_eq!(last_opacity, Some("1"), "{js}");
+        }
+        assert!(FADE_IN.starts_with("(()=>") && FADE_IN.contains("void b.offsetWidth")); // one script, forced layout
     }
 
     #[test]
