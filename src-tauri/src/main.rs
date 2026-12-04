@@ -12,7 +12,13 @@
 //      quits),
 //   5. opens the full window at start and keeps the island out of its way, as the owner chose in Settings
 //      (<Nexo home>/settings.json "ui"): the island fades out while the window is open and comes back when it is
-//      minimised or closed. One island and one full window at most; a newer change cancels one still fading.
+//      minimised or closed. One island and one full window at most; a newer change cancels one still fading,
+//   6. gives the island real glass: Windows blurs the desktop behind the window (Tauri's own window effect, the
+//      system blur-behind), and a window region clips the window, and so the blur, to the island's exact capsule.
+//      The page reports its live shape in the title ("Nexo|<w>|<h>|<radius>") every frame while it changes size,
+//      so the blur follows the morph. The page is told whether real blur is on (<html data-backdrop="blur">); when
+//      it is not (the owner's "Reduce transparency", Windows' own transparency effects switched off, NEXO_NO_GLASS
+//      set, or a system without blur) it paints a dense fallback material instead. Nothing fakes the desktop.
 // No Coucou code is used; the ideas come from our own study notes (vault knowledge-base/entries/coucou.md).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -24,6 +30,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use tauri::window::{Effect, EffectsBuilder};
 use tauri::{Manager, PhysicalPosition, PhysicalSize, RunEvent, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 
 /// The fixed window, in CSS px: the largest island (island_web.WINDOW in the vault).
@@ -33,6 +40,8 @@ const WINDOW_H: f64 = 460.0;
 const CLOSED: (f64, f64) = (150.0, 38.0);
 /// Clicks are taken a little before the cursor reaches the island's edge.
 const HIT_MARGIN: f64 = 6.0;
+/// The island's distance from the top of the window (island_web.GAP / the page's GAP), CSS px.
+const GAP: f64 = 10.0;
 
 struct Brain(Mutex<Option<Child>>);
 
@@ -89,11 +98,14 @@ struct Prefs {
     show_when_minimised: bool,
     animations: bool,
     open_main_on_start: bool,
+    /// "Reduce transparency": no desktop blur, the page's dense material instead.
+    solid: bool,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { island_enabled: true, auto_hide: true, show_when_minimised: true, animations: true, open_main_on_start: true }
+        Prefs { island_enabled: true, auto_hide: true, show_when_minimised: true, animations: true, open_main_on_start: true,
+                solid: false }
     }
 }
 
@@ -108,6 +120,7 @@ fn prefs_from(text: &str) -> Prefs {
         show_when_minimised: b("island_show_when_minimised", d.show_when_minimised),
         animations: b("island_animations", d.animations),
         open_main_on_start: b("open_main_on_start", d.open_main_on_start),
+        solid: b("island_solid", d.solid),
     }
 }
 
@@ -153,14 +166,14 @@ fn quit_on_close(p: &Prefs) -> bool {
 
 const FADE_MS: u64 = 180;
 // The fade runs on the island page's body (the page's own transforms are on #island and inside it).
-const FADE_OUT: &str = "document.body&&(document.body.style.transition='opacity .18s ease, transform .18s ease',\
+const FADE_OUT: &str = "window.nexoHide?nexoHide():document.body&&(document.body.style.transition='opacity .18s ease, transform .18s ease',\
 document.body.style.opacity='0',document.body.style.transform='translateY(-14px)');";
 // One script that always ends visible: start state, a forced layout, then the target. Two separate scripts could run in
 // the wrong order while the page loads and leave the island fully transparent (seen as an intermittent CI failure).
-const FADE_IN: &str = "(()=>{const b=document.body;if(!b)return;b.style.transition='none';b.style.opacity='0';\
+const FADE_IN: &str = "(()=>{if(window.nexoShow){nexoShow();}const b=document.body;if(!b)return;b.style.transition='none';b.style.opacity='0';\
 b.style.transform='translateY(-14px)';void b.offsetWidth;b.style.transition='opacity .18s ease, transform .18s ease';\
 b.style.opacity='1';b.style.transform='none';})()";
-const NO_FADE: &str = "document.body&&(document.body.style.transition='none',document.body.style.opacity='1',document.body.style.transform='none');";
+const NO_FADE: &str = "window.nexoReset&&nexoReset();document.body&&(document.body.style.transition='none',document.body.style.opacity='1',document.body.style.transform='none');";
 
 /// The island window and its show/hide state. A newer request cancels a hide still fading (generation counter).
 #[derive(Clone)]
@@ -225,6 +238,7 @@ fn sync_island(app: &tauri::AppHandle, now: AppWin, force: bool) {
     let p = prefs();
     let want = island_wanted(now, &p);
     if want {
+        apply_glass(&island.win, &p);
         island.show(p.animations);
     } else {
         island.hide(p.animations);
@@ -250,6 +264,119 @@ fn start_brain(script: &PathBuf, project: Option<&str>) -> std::io::Result<Child
         }
     }
     Err(last.unwrap())
+}
+
+// ---- glass ---------------------------------------------------------------------------------------------------
+
+/// The island's shape from the page title "Nexo|<w>|<h incl. gap>|<radius>" (CSS px). Old pages send no radius: a
+/// capsule (half the island's height) is assumed.
+fn island_shape(title: &str) -> (f64, f64, f64) {
+    let (w, h) = island_size(title);
+    let r = title.split('|').nth(3).and_then(|r| r.parse::<f64>().ok()).filter(|r| *r >= 0.0);
+    let body = (h - GAP).max(0.0);
+    (w, h, r.unwrap_or(body / 2.0).min(body / 2.0).min(w / 2.0))
+}
+
+/// The window region for that shape, in the window's physical pixels: (left, top, right, bottom, corner diameter).
+/// The island is centred in the fixed window, GAP below its top edge.
+fn region_rect(shape: (f64, f64, f64), k: f64) -> (i32, i32, i32, i32, i32) {
+    let (w, h, r) = shape;
+    let left = ((WINDOW_W - w) / 2.0 * k).floor();
+    let right = ((WINDOW_W + w) / 2.0 * k).ceil();
+    let top = (GAP * k).floor();
+    let bottom = (h * k).ceil().max(top + 1.0);
+    (left as i32, top as i32, right as i32, bottom as i32, (2.0 * r * k).round() as i32)
+}
+
+/// Should the desktop be blurred behind the island? Not when the owner asked for less transparency, when Windows'
+/// own "Transparency effects" are off, or when a test switches it off.
+fn glass_wanted(p: &Prefs) -> bool {
+    !p.solid && std::env::var_os("NEXO_NO_GLASS").is_none() && native::transparency_effects_on()
+}
+
+/// Turn the system blur on or off behind the island and tell the page which material to paint.
+fn apply_glass(win: &WebviewWindow, p: &Prefs) {
+    let on = glass_wanted(p);
+    let r = if on { win.set_effects(EffectsBuilder::new().effect(Effect::Blur).build()) } else { win.set_effects(None) };
+    if let Err(e) = r {
+        log(&format!("glass: could not {} the blur: {e}", if on { "turn on" } else { "turn off" }));
+    }
+    let _ = win.eval(backdrop_script(on));
+}
+
+fn backdrop_script(on: bool) -> &'static str {
+    if on {
+        "document.documentElement.dataset.backdrop='blur'"
+    } else {
+        "document.documentElement.dataset.backdrop='none'"
+    }
+}
+
+/// Clip the window (its drawing, its clicks and the blur behind it) to the island's shape.
+fn clip_to(win: &WebviewWindow, shape: (f64, f64, f64)) {
+    let k = win.scale_factor().unwrap_or(1.0);
+    native::set_region(win, region_rect(shape, k));
+}
+
+#[cfg(windows)]
+mod native {
+    use std::ffi::c_void;
+    use tauri::WebviewWindow;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetWindowRgn(hwnd: *mut c_void, hrgn: *mut c_void, redraw: i32) -> i32;
+    }
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateRoundRectRgn(x1: i32, y1: i32, x2: i32, y2: i32, w: i32, h: i32) -> *mut c_void;
+        fn DeleteObject(h: *mut c_void) -> i32;
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(key: *mut c_void, sub: *const u16, value: *const u16, flags: u32, kind: *mut u32,
+                        data: *mut c_void, len: *mut u32) -> i32;
+    }
+
+    pub fn set_region(win: &WebviewWindow, (l, t, r, b, d): (i32, i32, i32, i32, i32)) {
+        let Ok(hwnd) = win.hwnd() else { return };
+        unsafe {
+            // +1: a region's right and bottom edges are exclusive
+            let rgn = CreateRoundRectRgn(l, t, r + 1, b + 1, d, d);
+            if rgn.is_null() {
+                return;
+            }
+            if SetWindowRgn(hwnd.0, rgn, 1) == 0 {
+                DeleteObject(rgn); // on success Windows owns the region; on failure it is ours to free
+            }
+        }
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// Windows' Settings > Personalization > Colors > "Transparency effects". Unreadable: on (Windows' default).
+    pub fn transparency_effects_on() -> bool {
+        const HKCU: usize = 0x8000_0001;
+        const RRF_RT_REG_DWORD: u32 = 0x10;
+        let sub = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+        let name = wide("EnableTransparency");
+        let (mut v, mut len) = (1u32, 4u32);
+        let rc = unsafe {
+            RegGetValueW(HKCU as *mut c_void, sub.as_ptr(), name.as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(),
+                         &mut v as *mut u32 as *mut c_void, &mut len)
+        };
+        rc != 0 || v != 0
+    }
+}
+
+#[cfg(not(windows))]
+mod native {
+    pub fn set_region(_win: &tauri::WebviewWindow, _r: (i32, i32, i32, i32, i32)) {}
+    pub fn transparency_effects_on() -> bool {
+        true
+    }
 }
 
 /// "Nexo|680|210" -> (680, 210); anything else -> the closed island.
@@ -396,8 +523,13 @@ fn main() {
             let url: tauri::Url = format!("http://127.0.0.1:{port}/island.html#t={token}").parse()?;
             let island: IslandSize = Arc::new(Mutex::new(CLOSED));
             let size_from_page = island.clone();
+            let told = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let win = WebviewWindowBuilder::new(app, "island", WebviewUrl::External(url))
-                .on_document_title_changed(move |_win, title| {
+                .on_document_title_changed(move |win, title| {
+                    clip_to(&win, island_shape(&title));
+                    if !told.swap(true, Ordering::SeqCst) {
+                        let _ = win.eval(backdrop_script(glass_wanted(&prefs()))); // the page has loaded: say which material
+                    }
                     let new = island_size(&title);
                     let mut cur = size_from_page.lock().unwrap();
                     if *cur != new {
@@ -417,6 +549,8 @@ fn main() {
                 .visible(show_early)
                 .build()?;
             place(&win);
+            clip_to(&win, island_shape("")); // never a full-window blur, even before the page loads
+            apply_glass(&win, &prefs());
             if click_through_on {
                 let _ = win.set_ignore_cursor_events(true);
             }
@@ -494,6 +628,38 @@ mod tests {
             assert_eq!(last_opacity, Some("1"), "{js}");
         }
         assert!(FADE_IN.starts_with("(()=>") && FADE_IN.contains("void b.offsetWidth")); // one script, forced layout
+    }
+
+    #[test]
+    fn title_gives_the_glass_shape() {
+        assert_eq!(island_shape("Nexo|280|74|32"), (280.0, 74.0, 32.0));
+        assert_eq!(island_shape("Nexo|380|74"), (380.0, 74.0, 32.0)); // older page: a capsule
+        assert_eq!(island_shape("Nexo|620|400|300"), (620.0, 400.0, 195.0)); // never rounder than a capsule
+        assert_eq!(island_shape("Nexo|280|74|-3"), (280.0, 74.0, 32.0));
+        assert_eq!(island_shape("junk"), (CLOSED.0, CLOSED.1, (CLOSED.1 - GAP) / 2.0));
+    }
+
+    #[test]
+    fn region_is_centred_below_the_gap_in_real_pixels() {
+        assert_eq!(region_rect((280.0, 74.0, 32.0), 1.0), (200, 10, 480, 74, 64));
+        assert_eq!(region_rect((280.0, 74.0, 32.0), 1.5), (300, 15, 720, 111, 96));
+        let (l, _, r, _, _) = region_rect((281.0, 74.0, 32.0), 1.25); // fractions round outwards: nothing is cut off
+        assert!(l as f64 <= (680.0 - 281.0) / 2.0 * 1.25 && r as f64 >= (680.0 + 281.0) / 2.0 * 1.25);
+        assert!(region_rect((1.0, 1.0, 0.0), 1.0).3 > region_rect((1.0, 1.0, 0.0), 1.0).1); // never an empty region
+    }
+
+    #[test]
+    fn reduce_transparency_is_read() {
+        assert!(prefs_from(r#"{"ui": {"island_solid": true}}"#).solid);
+        assert!(!Prefs::default().solid);
+        assert!(!glass_wanted(&Prefs { solid: true, ..Prefs::default() }));
+    }
+
+    #[test]
+    fn fades_use_the_page_glass_hooks_when_present() {
+        assert!(FADE_OUT.starts_with("window.nexoHide?nexoHide():"));
+        assert!(FADE_IN.contains("if(window.nexoShow){nexoShow();}"));
+        assert!(NO_FADE.starts_with("window.nexoReset&&nexoReset();"));
     }
 
     #[test]

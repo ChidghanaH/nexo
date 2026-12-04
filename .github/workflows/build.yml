@@ -95,6 +95,17 @@ jobs:
           ./ci/visual-test.ps1 -Exe $exe -Name "2-no-click-through" -Env "NEXO_NO_CLICK_THROUGH=1"
           ./ci/visual-test.ps1 -Exe $exe -Name "3-shown-at-start" -Env "NEXO_SHOW_EARLY=1"
 
+      # Glass on a real Windows desktop: striped background, real blur behind the island, clean corners, the blur
+      # following the island when it grows, no dark flash at start; then the same with the blur switched off.
+      # Report only for now, like the other screen tests.
+      - name: Glass test (desktop blur, corners, morph, start)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $exe = "src-tauri/target/release/nexo.exe"
+          ./ci/glass-test.ps1 -Exe $exe -Name "glass-1-blur" -Expect blur
+          ./ci/glass-test.ps1 -Exe $exe -Name "glass-2-no-glass" -Env "NEXO_NO_GLASS=1" -Expect none
+
       # The full Nexo window: the stand-in brain asks for it, the app must log that it opened. Report only for now.
       - name: App window test (the full window opens)
         continue-on-error: true
