@@ -82,7 +82,7 @@ $s1 = Shot; $s1.Save((Join-Path $out "$Name-closed.png"), [Drawing.Imaging.Image
 $left = $cx - 140; $top = 10
 $inside = Spread $s1 ($cx - 40) ($cx + 40) ($top + 32)
 $corner = $s1.GetPixel($left + 2, $top + 2); $beside = $s1.GetPixel($cx + 300, 30); $below = $s1.GetPixel($cx, $top + 64 + 20)
-$blur = if ($Expect -eq 'blur') { if ($inside -lt 150) { "PASS (spread $inside)" } else { "FAIL (spread $inside: stripes still sharp behind the island)" } }
+$blur = if ($Expect -eq 'blur') { if ($inside -lt 150) { "PASS (spread $inside)" } else { "FAIL (spread $($inside): stripes still sharp behind the island)" } }
         else { if ($inside -lt 150) { "PASS-SOLID (spread $inside)" } else { "FAIL (spread $inside)" } }
 $corners = if ((& $isStripe $corner) -and (& $isStripe $beside) -and (& $isStripe $below)) { 'PASS' }
            else { "FAIL (corner=$($corner.Name) beside=$($beside.Name) below=$($below.Name))" }
@@ -108,7 +108,7 @@ $ok = ($blur -like 'PASS*') -and ($corners -eq 'PASS') -and ($morph -like 'PASS*
 "$Name  GLASS=$(if ($ok) { 'PASS' } else { 'FAIL' })"
 if (-not $ok) {
   $log = Join-Path $env:LOCALAPPDATA 'Nexo\app.log'
-  "$Name  app.log:"; if (Test-Path $log) { Get-Content $log | Select-Object -Last 12 | ForEach-Object { "    $_" } } else { "    (no log)" }
+  "$Name  app.log:"; if (Test-Path $log) { Get-Content $log | Select-Object -Last 20 | ForEach-Object { "    $_" } } else { "    (no log)" }
 }
 try { $app.Kill() } catch {}; try { $bg.Kill() } catch {}
 Get-Process pythonw, python -ErrorAction SilentlyContinue | Stop-Process -ErrorAction SilentlyContinue

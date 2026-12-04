@@ -297,6 +297,9 @@ fn glass_wanted(p: &Prefs) -> bool {
 /// Turn the system blur on or off behind the island and tell the page which material to paint.
 fn apply_glass(win: &WebviewWindow, p: &Prefs) {
     let on = glass_wanted(p);
+    log(&format!("glass: blur {} (reduce transparency {}, Windows transparency effects {}, NEXO_NO_GLASS {})",
+                 if on { "on" } else { "off" }, p.solid, native::transparency_effects_on(),
+                 std::env::var_os("NEXO_NO_GLASS").is_some()));
     let r = if on { win.set_effects(EffectsBuilder::new().effect(Effect::Blur).build()) } else { win.set_effects(None) };
     if let Err(e) = r {
         log(&format!("glass: could not {} the blur: {e}", if on { "turn on" } else { "turn off" }));
@@ -346,8 +349,14 @@ mod native {
             if rgn.is_null() {
                 return;
             }
-            if SetWindowRgn(hwnd.0, rgn, 1) == 0 {
+            let ok = SetWindowRgn(hwnd.0, rgn, 1) != 0;
+            if !ok {
                 DeleteObject(rgn); // on success Windows owns the region; on failure it is ours to free
+            }
+            // the first few, so the log says whether Windows took the shape (a failure is always logged)
+            static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if !ok || SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
+                super::log(&format!("glass: window region {l},{t}-{r},{b} round {d}: {}", if ok { "set" } else { "REFUSED" }));
             }
         }
     }
