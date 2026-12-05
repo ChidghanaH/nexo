@@ -85,18 +85,42 @@ jobs:
         run: cargo test --release --locked
 
       # See-through check on a real Windows desktop: red window behind, Nexo in front, screenshot, pixel checks.
-      # Three variants find which setting makes the area around the island dark. Report only for now.
+      # Three variants (as built, no click-through, shown at start). Blocking: any variant not PASS fails the build,
+      # NO-SCREEN included (the test could not see the desktop, so nothing was verified).
       - name: Visual test (see-through window)
-        continue-on-error: true
         shell: pwsh
         run: |
           $exe = "src-tauri/target/release/nexo.exe"
-          ./ci/visual-test.ps1 -Exe $exe -Name "1-as-built"
-          ./ci/visual-test.ps1 -Exe $exe -Name "2-no-click-through" -Env "NEXO_NO_CLICK_THROUGH=1"
-          ./ci/visual-test.ps1 -Exe $exe -Name "3-shown-at-start" -Env "NEXO_SHOW_EARLY=1"
+          $bad = @()
+          # each run prints its report; its last line is the result (PASS, FAIL or NO-SCREEN)
+          $o = @(./ci/visual-test.ps1 -Exe $exe -Name "1-as-built"); $o
+          if ($o[-1] -ne 'PASS' -or -not ($o -match 'CLICK-AREA=PASS')) { $bad += "1-as-built" }
+          $o = @(./ci/visual-test.ps1 -Exe $exe -Name "2-no-click-through" -Env "NEXO_NO_CLICK_THROUGH=1"); $o
+          if ($o[-1] -ne 'PASS' -or -not ($o -match 'CLICK-AREA=PASS')) { $bad += "2-no-click-through" }
+          $o = @(./ci/visual-test.ps1 -Exe $exe -Name "3-shown-at-start" -Env "NEXO_SHOW_EARLY=1"); $o
+          if ($o[-1] -ne 'PASS' -or -not ($o -match 'CLICK-AREA=PASS')) { $bad += "3-shown-at-start" }
+          if ($bad) { "::error::visual test failed: $($bad -join ', ')"; exit 1 }
+
+      # Glass on a real Windows desktop, over a striped background: clean corners, the clip following the island when
+      # it grows, no dark flash at start, the page told which material to paint. The default glass is blocking.
+      - name: Glass test (default glass)
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $out = @(./ci/glass-test.ps1 -Exe "src-tauri/target/release/nexo.exe" -Name "glass-1-default" -Expect none); $out
+          if (-not ($out -match 'GLASS=PASS')) { "::error::default glass test failed"; exit 1 }
+
+      # The opt-in experimental real blur. Report only: on this Windows Server runner it paints the window black
+      # (known, see main.rs); on a normal desktop the owner checks it by eye.
+      - name: Glass test (opt-in real blur, report only)
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        shell: pwsh
+        run: ./ci/glass-test.ps1 -Exe "src-tauri/target/release/nexo.exe" -Name "glass-2-blur-optin" -Env "NEXO_GLASS=1" -Expect blur
 
       # The full Nexo window: the stand-in brain asks for it, the app must log that it opened. Report only for now.
       - name: App window test (the full window opens)
+        if: ${{ !cancelled() }}
         continue-on-error: true
         shell: pwsh
         run: ./ci/app-window-test.ps1 -Exe "src-tauri/target/release/nexo.exe"
