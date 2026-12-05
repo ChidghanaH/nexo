@@ -95,10 +95,10 @@ jobs:
           ./ci/visual-test.ps1 -Exe $exe -Name "2-no-click-through" -Env "NEXO_NO_CLICK_THROUGH=1"
           ./ci/visual-test.ps1 -Exe $exe -Name "3-shown-at-start" -Env "NEXO_SHOW_EARLY=1"
 
-      # Glass on a real Windows desktop: striped background, real blur behind the island, clean corners, the blur
-      # following the island when it grows, no dark flash at start; then the same with the blur switched off.
+      # Glass on a real Windows desktop, over a striped background: clean corners, the clip following the island when
+      # it grows, no dark flash at start. First the default (the page's material), then the opt-in real blur.
       # Report only for now, like the other screen tests.
-      - name: Glass test (desktop blur, corners, morph, start)
+      - name: Glass test (corners, morph, start; opt-in blur)
         continue-on-error: true
         shell: pwsh
         run: |

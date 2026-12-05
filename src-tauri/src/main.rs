@@ -13,12 +13,12 @@
 //   5. opens the full window at start and keeps the island out of its way, as the owner chose in Settings
 //      (<Nexo home>/settings.json "ui"): the island fades out while the window is open and comes back when it is
 //      minimised or closed. One island and one full window at most; a newer change cancels one still fading,
-//   6. gives the island real glass: Windows blurs the desktop behind the window (Tauri's own window effect, the
-//      system blur-behind), and a window region clips the window, and so the blur, to the island's exact capsule.
-//      The page reports its live shape in the title ("Nexo|<w>|<h>|<radius>") every frame while it changes size,
-//      so the blur follows the morph. The page is told whether real blur is on (<html data-backdrop="blur">); when
-//      it is not (the owner's "Reduce transparency", Windows' own transparency effects switched off, NEXO_NO_GLASS
-//      set, or a system without blur) it paints a dense fallback material instead. Nothing fakes the desktop.
+//   6. gives the island glass: a window region clips the window to the island's exact capsule, and the page paints
+//      the glass material. The page reports its live shape in the title ("Nexo|<w>|<h>|<radius>") every frame while
+//      it changes size, so the clip follows the morph. Real desktop blur (Windows' system blur-behind, Tauri's own
+//      window effect, clipped by the same region) is an experimental opt-in, "island_blur": on CI's Windows Server
+//      it painted the whole window black. The page is told whether real blur is on (<html data-backdrop="blur">);
+//      when it is not, it paints a denser material. Nothing fakes the desktop.
 // No Coucou code is used; the ideas come from our own study notes (vault knowledge-base/entries/coucou.md).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
