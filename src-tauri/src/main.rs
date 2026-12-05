@@ -100,12 +100,15 @@ struct Prefs {
     open_main_on_start: bool,
     /// "Reduce transparency": no desktop blur, the page's dense material instead.
     solid: bool,
+    /// "Real desktop blur (experimental)": off unless the owner turns it on, because on some Windows machines the
+    /// system blur paints the whole window black (CI's Windows Server does, with transparency effects reported on).
+    blur: bool,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
         Prefs { island_enabled: true, auto_hide: true, show_when_minimised: true, animations: true, open_main_on_start: true,
-                solid: false }
+                solid: false, blur: false }
     }
 }
 
@@ -121,6 +124,7 @@ fn prefs_from(text: &str) -> Prefs {
         animations: b("island_animations", d.animations),
         open_main_on_start: b("open_main_on_start", d.open_main_on_start),
         solid: b("island_solid", d.solid),
+        blur: b("island_blur", d.blur),
     }
 }
 
@@ -288,17 +292,21 @@ fn region_rect(shape: (f64, f64, f64), k: f64) -> (i32, i32, i32, i32, i32) {
     (left as i32, top as i32, right as i32, bottom as i32, (2.0 * r * k).round() as i32)
 }
 
-/// Should the desktop be blurred behind the island? Not when the owner asked for less transparency, when Windows'
-/// own "Transparency effects" are off, or when a test switches it off.
+/// Should the desktop be blurred behind the island? Only when the owner turned the experimental blur on (or a test
+/// does, with NEXO_GLASS), and never when they asked for less transparency, when Windows' own "Transparency effects"
+/// are off, or when a test switches it off.
 fn glass_wanted(p: &Prefs) -> bool {
-    !p.solid && std::env::var_os("NEXO_NO_GLASS").is_none() && native::transparency_effects_on()
+    (p.blur || std::env::var_os("NEXO_GLASS").is_some())
+        && !p.solid
+        && std::env::var_os("NEXO_NO_GLASS").is_none()
+        && native::transparency_effects_on()
 }
 
 /// Turn the system blur on or off behind the island and tell the page which material to paint.
 fn apply_glass(win: &WebviewWindow, p: &Prefs) {
     let on = glass_wanted(p);
-    log(&format!("glass: blur {} (reduce transparency {}, Windows transparency effects {}, NEXO_NO_GLASS {})",
-                 if on { "on" } else { "off" }, p.solid, native::transparency_effects_on(),
+    log(&format!("glass: blur {} (asked for {}, reduce transparency {}, Windows transparency effects {}, NEXO_NO_GLASS {})",
+                 if on { "on" } else { "off" }, p.blur || std::env::var_os("NEXO_GLASS").is_some(), p.solid, native::transparency_effects_on(),
                  std::env::var_os("NEXO_NO_GLASS").is_some()));
     let r = if on { win.set_effects(EffectsBuilder::new().effect(Effect::Blur).build()) } else { win.set_effects(None) };
     if let Err(e) = r {
@@ -662,6 +670,16 @@ mod tests {
         assert!(prefs_from(r#"{"ui": {"island_solid": true}}"#).solid);
         assert!(!Prefs::default().solid);
         assert!(!glass_wanted(&Prefs { solid: true, ..Prefs::default() }));
+    }
+
+    #[test]
+    fn real_blur_is_opt_in() {
+        assert!(!Prefs::default().blur);
+        assert!(prefs_from(r#"{"ui": {"island_blur": true}}"#).blur);
+        assert!(!glass_wanted(&Prefs { blur: true, solid: true, ..Prefs::default() }));
+        if std::env::var_os("NEXO_GLASS").is_none() {
+            assert!(!glass_wanted(&Prefs::default()));
+        }
     }
 
     #[test]
